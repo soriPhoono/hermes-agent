@@ -10,6 +10,7 @@
       hermesVenv = hermes-agent.hermesVenv;
 
       configMergeScript = pkgs.callPackage ./configMergeScript.nix { };
+      profileMetaMergeScript = pkgs.callPackage ./profileMetaMergeScript.nix { };
 
       # Same lock-derived interpreter the packages use (nix/pythonLock.nix
       # owns the pm/lock.json -> family -> nixpkgs selection).
@@ -2007,6 +2008,142 @@ if mismatches:
         # ── Config merge + round-trip test ────────────────────────────────
         # Tests the merge script (Nix activation behavior) across 7
         # scenarios, then verifies Python's load_config() reads correctly.
+        # ── Profile metadata and Bot Mode ─────────────────────────────
+        # The options render profile.yaml keys on both modules, a profile
+        # without them leaves profile.yaml alone, and the merge keeps the
+        # keys the desktop writes while bumping the ui_meta revision that the
+        # backend uses as its compare-and-swap token.
+        profile-bot-mode = let
+          botProfile = {
+            displayName = "Scribe";
+            description = "Writes and edits long-form prose.";
+            bot = {
+              enable = true;
+              title = "Scribe";
+              settings.hidden = false;
+            };
+          };
+          nixosActivation = (evalNixosModule {
+            enable = true;
+            profiles.scribe = botProfile;
+            profiles.plain = { };
+          }).config.system.activationScripts."hermes-agent-setup".text;
+          homeActivation = (evalHomeModule {
+            enable = true;
+            bot.enable = true;
+            profiles.scribe = botProfile;
+          }).config.home.activation;
+          homeText = lib.concatMapStrings (e: e.data or "") (lib.attrValues homeActivation);
+
+          failures =
+            lib.optional (
+              !lib.hasInfix "hermes-profile-meta-merge /nix/store/" nixosActivation
+            ) "NixOS activation must merge profile.yaml for a Bot profile"
+            ++ lib.optional (
+              !lib.hasInfix "runuser -u hermes -g hermes -- /nix/store/" nixosActivation
+              || !lib.hasInfix "/var/lib/hermes/.hermes/profiles/scribe/profile.yaml" nixosActivation
+            ) "NixOS activation must merge the scribe profile.yaml as the service user"
+            ++ lib.optional (
+              lib.hasInfix "/var/lib/hermes/.hermes/profiles/plain/profile.yaml" nixosActivation
+            ) "a profile without metadata options must not touch profile.yaml"
+            ++ lib.optional (
+              lib.hasInfix "/var/lib/hermes/.hermes/profile.yaml" nixosActivation
+            ) "the default profile without metadata options must not touch profile.yaml"
+            ++ lib.optional (
+              !lib.hasInfix "/home/hermes-check/.hermes/profiles/scribe/profile.yaml" homeText
+            ) "Home Manager activation must merge the scribe profile.yaml"
+            ++ lib.optional (
+              !lib.hasInfix "/home/hermes-check/.hermes/profile.yaml" homeText
+            ) "Home Manager activation must mark the default profile as a Bot";
+
+          nixMeta = pkgs.writeText "profile-meta.json" (builtins.toJSON {
+            display_name = "Scribe";
+            description = "Writes and edits long-form prose.";
+            description_auto = false;
+            ui_meta.hermes-bots = { title = "Scribe"; hidden = false; };
+          });
+          desktopFixture = pkgs.writeText "profile.yaml" ''
+            name: scribe
+            description: auto text
+            description_auto: true
+            ui_meta:
+              hermes-bots:
+                title: Old
+                color: "#123456"
+                groups: [ops]
+              hermes-rooms:
+                log: keep
+            _ui_meta_revisions:
+              hermes-bots: 4
+              hermes-rooms: 2
+          '';
+          load = "${pkgs.yq-go}/bin/yq -o=json";
+        in
+        pkgs.runCommand "hermes-profile-bot-mode" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          set -eu
+          ${lib.concatMapStrings (f: ''
+            echo "FAIL: ${f}" >&2
+          '') failures}
+          ${lib.optionalString (failures != [ ]) "exit 1"}
+
+          fail() { echo "FAIL: $1" >&2; exit 1; }
+
+          # A fresh profile.yaml with the requested mode.
+          A=$(mktemp -d)
+          ${profileMetaMergeScript} ${nixMeta} "$A/profile.yaml" 0640
+          [ "$(stat -c %a "$A/profile.yaml")" = 640 ] || fail "A: wrong mode"
+          ${load} "$A/profile.yaml" | jq -e '
+            .display_name == "Scribe"
+            and .ui_meta."hermes-bots".title == "Scribe"
+            and ._ui_meta_revisions."hermes-bots" == 1
+          ' > /dev/null || fail "A: fresh profile.yaml is wrong"
+
+          # Desktop keys stay, Nix keys win, only the changed block is bumped.
+          B=$(mktemp -d)
+          install -m 0600 ${desktopFixture} "$B/profile.yaml"
+          ${profileMetaMergeScript} ${nixMeta} "$B/profile.yaml" 0600
+          ${load} "$B/profile.yaml" | jq -e '
+            .name == "scribe"
+            and .description == "Writes and edits long-form prose."
+            and .description_auto == false
+            and .ui_meta."hermes-bots".title == "Scribe"
+            and .ui_meta."hermes-bots".hidden == false
+            and .ui_meta."hermes-bots".color == "#123456"
+            and .ui_meta."hermes-bots".groups == ["ops"]
+            and .ui_meta."hermes-rooms".log == "keep"
+            and ._ui_meta_revisions."hermes-bots" == 5
+            and ._ui_meta_revisions."hermes-rooms" == 2
+          ' > /dev/null || { ${load} "$B/profile.yaml"; fail "B: merge lost or misapplied keys"; }
+
+          # A second activation changes nothing and keeps the inode.
+          ln "$B/profile.yaml" "$B/previous-inode"
+          ${profileMetaMergeScript} ${nixMeta} "$B/profile.yaml" 0600
+          [ "$(stat -c %i "$B/profile.yaml")" = "$(stat -c %i "$B/previous-inode")" ] \
+            || fail "C: an unchanged merge rewrote profile.yaml"
+          ${load} "$B/profile.yaml" | jq -e '._ui_meta_revisions."hermes-bots" == 5' > /dev/null \
+            || fail "C: an unchanged merge bumped the revision"
+
+          # Hermes itself reads the merged file as a Bot-Mode-managed install.
+          H=$(mktemp -d)
+          mkdir -p "$H/profiles/scribe"
+          cp "$B/profile.yaml" "$H/profiles/scribe/profile.yaml"
+          HOME=$TMPDIR HERMES_HOME="$H" ${hermesVenv}/bin/python3 - "$H" <<'PY'
+          import sys
+          from pathlib import Path
+          from tools.bot_mode_probe import is_bot_mode_managed
+          from hermes_cli.profiles import read_profile_meta
+          home = Path(sys.argv[1])
+          assert is_bot_mode_managed(home), "probe does not see the Bot marker"
+          meta = read_profile_meta(home / "profiles" / "scribe")
+          assert meta["bot_title"] == "Scribe", meta
+          assert meta["display_name"] == "Scribe", meta
+          PY
+
+          echo "=== profile-bot-mode passed ==="
+          mkdir -p $out
+          echo ok > $out/result
+        '';
+
         config-roundtrip = let
           # Nix settings used across scenarios
           nixSettings = pkgs.writeText "nix-settings.json" (builtins.toJSON {

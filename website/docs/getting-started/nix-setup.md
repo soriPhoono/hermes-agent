@@ -427,7 +427,8 @@ package installation should not claim arbitrary executable names. The normal
 A profile accepts the profile-local options `settings`, `configFile`,
 `environment`, `environmentFiles`, `authFile`, `authFileForceOverwrite`,
 `workingDirectory`, `documents`, `hermesHomeFiles`, `mcpServers`,
-`extraPlugins`, `extraArgs`, `restart`, `restartSec`, and `gateway.enable`.
+`extraPlugins`, `extraArgs`, `restart`, `restartSec`, `displayName`,
+`description`, `bot`, and `gateway.enable`.
 Package construction remains installation-wide: configure `package`,
 `extraPackages`, `extraPythonPackages`, and `extraDependencyGroups` at
 `services.hermes-agent`, and every profile uses the resulting package and PATH.
@@ -447,6 +448,41 @@ Named profiles work for interactive commands in NixOS container mode, but
 named profile gateways do not: the managed container supervises only the
 default profile gateway. The module rejects that combination rather than
 silently omitting the service.
+
+### Bot Mode
+
+A profile becomes a [Bot Mode](../user-guide/bot-mode.md) Bot when its
+`profile.yaml` carries a `ui_meta.hermes-bots` block. Set `bot.enable` to have
+the module write that block, on a named profile or on the default profile:
+
+```nix
+{
+  services.hermes-agent.profiles.scribe = {
+    displayName = "Scribe";
+    description = "Writes and edits long-form prose.";
+    bot = {
+      enable = true;
+      title = "Scribe";
+      settings.color = "#7c3aed";
+    };
+    hermesHomeFiles."SOUL.md" = ./scribe-soul.md;
+  };
+}
+```
+
+`displayName` and `description` go to `display_name` and `description` in
+`profile.yaml`; `bot.title` and `bot.settings` go to `ui_meta.hermes-bots`
+(see `BotMeta` in `apps/desktop/src/plugins/hermes-bots/types.ts` for its
+keys). The desktop writes this file too, so activation merges into it the way
+it merges `config.yaml`: the declared keys win, and the keys the desktop adds
+(groups, the canonical chat, the avatar) stay. When a merge changes the
+`hermes-bots` block it bumps that block's revision, so an open desktop
+reloads the Bot instead of writing its older copy back. Turning `bot.enable`
+off later leaves the block on disk.
+
+The marker also lets the canonical Bot Chat use `message_agent` on a headless
+install. The chat itself is still created once, by the desktop or with
+`hermes -p <bot> chat -c "Bot Chat" --create-if-missing`.
 
 Profile names must be canonical lowercase identifiers matching
 `[a-z0-9][a-z0-9_-]{0,63}`. The reserved names `default`, `hermes`, `root`,

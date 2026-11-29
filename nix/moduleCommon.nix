@@ -383,6 +383,73 @@ let
         '';
       };
 
+      # ── Profile metadata and Bot Mode ──────────────────────────────────
+      # These keys go to HERMES_HOME/profile.yaml, the metadata about the
+      # profile, and not to config.yaml. See mkProfileMeta.
+      displayName = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          The friendly name of this profile, written to `display_name` in
+          profile.yaml. It is presentation only: `hermes -p`, service names
+          and cron jobs keep using the profile ID. `null` leaves the value on
+          disk alone.
+        '';
+      };
+
+      description = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = ''
+          A one or two sentence role description, written to `description` in
+          profile.yaml. Hermes shows it to teammate Bots and to the kanban
+          decomposer, so they know which profile to hand a job. The module
+          also writes `description_auto: false`, so the auto-describer does
+          not replace it. `null` leaves the value on disk alone.
+        '';
+      };
+
+      bot = {
+        enable = lib.mkEnableOption ''
+          Bot Mode for this profile. The module writes the
+          `ui_meta.hermes-bots` block to profile.yaml, the marker that adds
+          the profile to the Bot Mode roster of the desktop app and lets the
+          canonical "Bot Chat" session use `message_agent` on a headless
+          install.
+
+          Disabling the option later leaves the block on disk; remove the
+          Bot from the desktop roster, or delete the block, to unmark it'';
+
+        title = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "The name of the Bot in the roster. `null` leaves the value on disk alone.";
+        };
+
+        settings = mkOption {
+          type = deepConfigType;
+          default = { };
+          description = ''
+            Further keys of the `ui_meta.hermes-bots` block, for example
+            `hidden`, `color`, `shape`, `pinned`, `sectionId` and
+            `sectionName`. See BotMeta in
+            apps/desktop/src/plugins/hermes-bots/types.ts.
+
+            The merge works like the one for `settings`: these keys replace
+            the keys on disk at each activation, and the keys that the desktop
+            writes (groups, the canonical chat, the avatar) stay. A key set
+            here thus reverts a change made in the desktop on the next
+            activation.
+          '';
+          example = literalExpression ''
+            {
+              hidden = false;
+              color = "#7c3aed";
+            }
+          '';
+        };
+      };
+
       # ── MCP Servers ────────────────────────────────────────────────────
       mcpServers = mkOption {
         type = types.attrsOf mcpServerType;
@@ -728,6 +795,21 @@ let
         extraDependencyGroups = (prev.extraDependencyGroups or [ ]) ++ cfg.extraDependencyGroups;
       });
 
+  # ── The rendered profile.yaml ───────────────────────────────────────────
+  # Only the keys that the options set. An empty result means that the
+  # module does not touch profile.yaml at all.
+  mkProfileMeta =
+    cfg:
+    lib.optionalAttrs (cfg.displayName != null) { display_name = cfg.displayName; }
+    // lib.optionalAttrs (cfg.description != null) {
+      inherit (cfg) description;
+      description_auto = false;
+    }
+    // lib.optionalAttrs cfg.bot.enable {
+      ui_meta.hermes-bots =
+        lib.optionalAttrs (cfg.bot.title != null) { inherit (cfg.bot) title; } // cfg.bot.settings;
+    };
+
   # ── The rendered config.yaml ────────────────────────────────────────────
   # YAML contains JSON, so the output of toJSON is a correct config.yaml.
   # terminal.cwd replaces the old MESSAGING_CWD environment variable. The
@@ -891,6 +973,9 @@ let
         inherit pkgs;
         documents = cfg.hermesHomeFiles;
       };
+      profileMeta = mkProfileMeta cfg;
+      profileMetaFile = pkgs.writeText "hermes-profile-meta.json" (builtins.toJSON profileMeta);
+      profileMetaMergeScript = pkgs.callPackage ./profileMetaMergeScript.nix { };
 
       inst = "${run}install ${installFlags}";
 
@@ -940,6 +1025,19 @@ let
             }
           ''
       )}
+
+      # profile.yaml: the display name, the description and the Bot Mode
+      # roster entry. The desktop writes this file at runtime as well, so
+      # this is a merge too. It runs as the same user as the config merge.
+      ${lib.optionalString (profileMeta != { }) ''
+        ${configRun}${profileMetaMergeScript} ${
+          lib.escapeShellArgs [
+            (toString profileMetaFile)
+            "${hermesHome}/profile.yaml"
+            modes.config
+          ]
+        }
+      ''}
 
       # The managed-mode marker. It makes an interactive shell also refuse to
       # change the configuration that Nix owns.
