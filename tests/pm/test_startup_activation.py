@@ -95,6 +95,34 @@ def test_drift_activates_intact_chains_and_reports_the_live_verdict(checked_stor
     assert os.environ["PATH"].split(os.pathsep) == [str(binaries[0].parent), user_dir]
 
 
+def test_external_steward_vouches_only_for_recorded_packages(checked_store, monkeypatch, served):
+    """Nix supplies the toolchain: an on-demand install must not flag the tools pm never installed."""
+    import json
+
+    binaries, _ = checked_store
+    engine = importlib.import_module("pm.install")
+    package = BinaryPackage()
+    package.name = "fourth"
+    package.probe_version = False
+    package.binary_rel = {"posix": "bin/fourth", "win32": "bin/fourth"}
+    registry._packages["fourth"] = package
+    docroot, url = served
+    archive, digest = make_tar(docroot, "fourth.tar.gz", {"bin/fourth": "fixture tool"})
+    lock = Lockfile(paths.lockfile_path())
+    lock.set_pin("fourth", "1.0", {"any": {"url": f"{url}/{archive}", "sha256": digest}})
+    lock.save()
+    assert engine.drift(include_venv=False) == {"fourth": "not installed or outdated"}
+
+    stamp = paths.install_stamp_path(paths.repo_root())
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps({"updateMechanism": "external"}), encoding="utf-8")
+    assert engine.drift(include_venv=False) == {}
+
+    # A package pm did install is still vouched for under an external steward.
+    binaries[0].unlink()
+    assert engine.drift(include_venv=False) == {"first": "not installed or outdated"}
+
+
 @pytest.mark.parametrize("surface", ["gateway", "cli"])
 @pytest.mark.parametrize("damaged", [False, True])
 def test_startup_uses_one_verdict(checked_store, monkeypatch, capsys, caplog, surface, damaged):

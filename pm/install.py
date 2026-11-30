@@ -1069,13 +1069,25 @@ def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,
         receipt.finalize(outcome, 0 if outcome == "ok" else 1, token=token)
 
 
+def _external_steward() -> bool:
+    """Whether the executing install's stamp hands updates to an external steward."""
+    try:
+        stamp = json.loads(paths.install_stamp_path(paths.repo_root()).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(stamp, dict) and stamp.get("updateMechanism") == "external"
+
+
 def drift(*, include_venv: bool = True) -> dict[str, str]:
     """Cheap stamp comparisons of the installed state
     against the lockfile. Maps package names to reasons; empty means healthy. Never
     installs, never touches the network. An install pm has never touched
     (no installed-state file) reports nothing — pm only vouches for what
     it installed. Lockfile packages this build doesn't know (version skew
-    during a partial update) are skipped, not fatal."""
+    during a partial update) are skipped, not fatal. Under an external
+    steward (Nix) the same holds per package: the steward supplies the
+    toolchain, so one on-demand install (a local model runtime) must not
+    make every tool pm never installed read as missing."""
     if not paths.facts_path().is_file() and not paths.runtime_facts_path().is_file():
         return {}
 
@@ -1083,6 +1095,7 @@ def drift(*, include_venv: bool = True) -> dict[str, str]:
     lockfile = _lockfile()
     facts = _facts()
     target = current_target()
+    external = _external_steward()
     for name in lockfile.names():
         try:
             package = get_package(name)
@@ -1093,6 +1106,8 @@ def drift(*, include_venv: bool = True) -> dict[str, str]:
         if package.missing_reason(target) is not None:
             continue
         if _installed_location(package, lockfile, target) is None:
+            if external and not facts.variants(name):
+                continue
             problems[name] = "not installed or outdated"
     try:
         venv = get_package("venv")
